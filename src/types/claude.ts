@@ -265,7 +265,11 @@ export function isClaudeDesktopGatewayAccount(account: ClaudeAccount): boolean {
 }
 
 export function isClaudeDesktopRuntimeAccount(account: ClaudeAccount): boolean {
-  return isClaudeDesktopGatewayAccount(account) || isClaudeDesktopOAuthAccount(account);
+  return (
+    isClaudeDesktopGatewayAccount(account)
+    || isClaudeDesktopOAuthAccount(account)
+    || isClaudeDesktopLinkAccount(account)
+  );
 }
 
 export function getClaudeAccountDisplayEmail(account: ClaudeAccount): string {
@@ -388,4 +392,9 @@ export function formatClaudeResetTime(value?: number | null): string {
   if (!value || !Number.isFinite(value)) return '';
   const seconds = value > 10_000_000_000 ? Math.floor(value / 1000) : Math.floor(value);
   return new Date(seconds * 1000).toLocaleString();
+}
+
+/** 通过授权链接（OAuth）添加、归属 Desktop 页的账号。 */
+export function isClaudeDesktopLinkAccount(account: ClaudeAccount): boolean {
+  return asPlainRecord(account.claude_config_raw)?.cockpitSurface === 'desktop';
 }

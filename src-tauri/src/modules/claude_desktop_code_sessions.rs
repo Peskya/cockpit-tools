@@ -13,10 +13,64 @@ const LIST_DIRECTORY: &str = "claude-code-sessions";
 const OBSERVED_FILE: &str = ".cockpit-observed-sessions.json";
 type Observed = BTreeMap<String, BTreeSet<String>>;
 
+/// Keys bound to the account that created the chat (remote/cloud sessions live on
+/// claude.ai under that account), so they must never leak into another account.
+const ACCOUNT_BOUND_KEYS: [&str; 3] = [
+    "bridgeSessionIds",
+    "cloudSessionId",
+    "remoteControlKeptServerCopyId",
+];
+
 struct Entry {
     bytes: Vec<u8>,
     modified: SystemTime,
     activity: u64,
+    cli_session_id: String,
+}
+
+fn local_id(file_name: &str) -> &str {
+    let name = file_name.strip_suffix(".json").unwrap_or(file_name);
+    name.strip_prefix("local_").unwrap_or(name)
+}
+
+fn deleted_local_id(file_name: &str) -> Option<&str> {
+    let name = file_name.strip_prefix("deleted_")?;
+    let name = name.strip_suffix(".json").unwrap_or(name);
+    Some(name.strip_prefix("local_").unwrap_or(name))
+}
+
+/// Copies the entry into the target account, keeping the target's own account-bound keys.
+fn import_bytes(source: &Entry, existing: Option<&Entry>) -> Result<Vec<u8>, String> {
+    let mut record: Value =
+        serde_json::from_slice(&source.bytes).map_err(|error| error.to_string())?;
+    let existing_record =
+        existing.and_then(|entry| serde_json::from_slice::<Value>(&entry.bytes).ok());
+    let mut changed = false;
+    if let Some(object) = record.as_object_mut() {
+        for key in ACCOUNT_BOUND_KEYS {
+            let replacement = existing_record
+                .as_ref()
+                .and_then(|value| value.get(key))
+                .cloned();
+            match replacement {
+                Some(value) => {
+                    if object.get(key) != Some(&value) {
+                        object.insert(key.to_string(), value);
+                        changed = true;
+                    }
+                }
+                None => changed |= object.remove(key).is_some(),
+            }
+        }
+    }
+    if !changed {
+        return Ok(source.bytes.clone());
+    }
+    let mut out = Vec::new();
+    let formatter = serde_json::ser::PrettyFormatter::with_indent(b"\t");
+    let mut serializer = serde_json::Serializer::with_formatter(&mut out, formatter);
+    serde::Serialize::serialize(&record, &mut serializer).map_err(|error| error.to_string())?;
+    Ok(out)
 }
 
 fn directory_exists(path: &Path) -> Result<bool, String> {
@@ -53,10 +107,15 @@ fn newest_entry(path: &Path) -> Result<Option<Entry>, String> {
         .unwrap_or_default()
         .max(record["lastFocusedAt"].as_u64().unwrap_or_default())
         .max(u64::try_from(modified_ms).unwrap_or(u64::MAX));
+    let cli_session_id = record["cliSessionId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
     Ok(Some(Entry {
         bytes,
         modified,
         activity,
+        cli_session_id,
     }))
 }
 
@@ -113,6 +172,8 @@ fn sync_lists(
     let mut newest = BTreeMap::<String, Entry>::new();
     let mut destination = BTreeMap::new();
     let mut newly_observed = false;
+    let mut deleted_ids = BTreeSet::<String>::new();
+    let mut cli_by_local = BTreeMap::<String, BTreeSet<String>>::new();
     for (account, account_dir) in uuid_subdirectories(root)? {
         for (org, org_dir) in uuid_subdirectories(&account_dir)? {
             let key = format!("{account}/{org}");
@@ -122,10 +183,20 @@ fn sync_lists(
                 let Ok(name) = file.file_name().into_string() else {
                     continue;
                 };
+                if let Some(id) = deleted_local_id(&name) {
+                    deleted_ids.insert(id.to_string());
+                    continue;
+                }
                 if !name.starts_with("local_") || !name.ends_with(".json") {
                     continue;
                 }
                 let entry = newest_entry(&file.path())?;
+                if let Some(entry) = &entry {
+                    cli_by_local
+                        .entry(local_id(&name).to_string())
+                        .or_default()
+                        .insert(entry.cli_session_id.clone());
+                }
                 if entry.is_some() {
                     newly_observed |= seen.insert(name.clone());
                 }
@@ -146,11 +217,37 @@ fn sync_lists(
         save_observed(&state_path, &observed)?;
     }
 
+    // A deletion tombstone for any alias removes every alias of the same conversation.
+    let deleted_cli: BTreeSet<String> = deleted_ids
+        .iter()
+        .filter_map(|id| cli_by_local.get(id))
+        .flatten()
+        .cloned()
+        .collect();
+    let target_identities: BTreeMap<String, String> = destination
+        .iter()
+        .filter_map(|(name, entry)| {
+            entry
+                .as_ref()
+                .map(|entry| (entry.cli_session_id.clone(), name.clone()))
+        })
+        .collect();
+
     let mut backup = None;
     let mut make_backup = Some(make_backup);
     let mut copied_new_entry = false;
     let writes = (|| {
         for (name, entry) in newest {
+            if deleted_ids.contains(local_id(&name)) || deleted_cli.contains(&entry.cli_session_id)
+            {
+                continue;
+            }
+            if target_identities
+                .get(&entry.cli_session_id)
+                .is_some_and(|existing_name| existing_name != &name)
+            {
+                continue;
+            }
             if let Some(existing) = destination.get(&name) {
                 let Some(existing) = existing else { continue };
                 if existing.activity >= entry.activity || existing.bytes == entry.bytes {
@@ -170,10 +267,15 @@ fn sync_lists(
                 target_exists = true;
             }
             let path = target_dir.join(&name);
-            atomic_write::write_bytes_atomic(&path, &entry.bytes)?;
+            let existing_entry = destination.get(&name).and_then(|value| value.as_ref());
+            let bytes = import_bytes(&entry, existing_entry)?;
+            atomic_write::write_bytes_atomic(&path, &bytes)?;
             copied_new_entry |= observed.entry(target_key.clone()).or_default().insert(name);
             // Preserve source mtime so copying cannot make an older entry win the next sync.
-            fs::File::open(&path)
+            // Windows requires a write handle to change file times.
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
                 .and_then(|file| file.set_modified(entry.modified))
                 .map_err(|error| error.to_string())?;
         }
@@ -187,7 +289,6 @@ fn sync_lists(
     writes.and(state_saved)
 }
 
-#[cfg(target_os = "macos")]
 pub(super) fn sync_before_launch(
     profile: &Path,
     account: &crate::models::claude::ClaudeAccount,
@@ -227,13 +328,16 @@ mod tests {
         fs::create_dir_all(dir).unwrap();
         let path = dir.join(name);
         let bytes = serde_json::to_vec(&json!({
-            "cliSessionId": "session-id-fixture",
+            "cliSessionId": format!("cli-{name}"),
             "title": title,
             "lastActivityAt": activity,
         }))
         .unwrap();
         fs::write(&path, &bytes).unwrap();
-        fs::File::open(path)
+        // Windows requires write access to change file times.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
             .unwrap()
             .set_modified(UNIX_EPOCH + Duration::from_millis(mtime))
             .unwrap();
@@ -275,6 +379,37 @@ mod tests {
         assert_eq!(fs::read(target.join(name)).unwrap(), next);
         assert!(!target.join("local_new.json").exists());
         assert!(source.join("local_new.json").is_file());
+    }
+
+    #[test]
+    fn claude_code_session_sync_honours_tombstones_and_keeps_account_bound_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let account = Uuid::new_v4();
+        let org = Uuid::new_v4();
+        let source = root
+            .path()
+            .join(Uuid::new_v4().to_string())
+            .join(org.to_string());
+        let target = root.path().join(account.to_string()).join(org.to_string());
+        write_entry(&source, "local_gone.json", "deleted elsewhere", 50, 1_000);
+        fs::write(source.join("deleted_gone"), b"").unwrap();
+        fs::write(
+            source.join("local_keep.json"),
+            serde_json::to_vec(&json!({
+                "cliSessionId": "cli-keep",
+                "lastActivityAt": 10,
+                "cloudSessionId": "cloud-of-source",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        sync_lists(root.path(), account, org, || panic!("no backup expected")).unwrap();
+        assert!(!target.join("local_gone.json").exists());
+        let copied: Value =
+            serde_json::from_slice(&fs::read(target.join("local_keep.json")).unwrap()).unwrap();
+        assert_eq!(copied["cliSessionId"], "cli-keep");
+        assert!(copied.get("cloudSessionId").is_none());
     }
 
     #[test]

@@ -538,10 +538,15 @@ pub async fn claude_oauth_login_complete(
     login_id: String,
     callback_or_code: String,
     email_hint: Option<String>,
+    surface: Option<String>,
 ) -> Result<ClaudeAccount, String> {
-    let account =
-        claude_account::complete_oauth_login(&login_id, &callback_or_code, email_hint.as_deref())
-            .await?;
+    let account = claude_account::complete_oauth_login(
+        &login_id,
+        &callback_or_code,
+        email_hint.as_deref(),
+        surface.as_deref(),
+    )
+    .await?;
     let _ = crate::modules::tray::update_tray_menu(&app);
     Ok(account)
 }
@@ -554,6 +559,20 @@ pub fn claude_oauth_login_cancel(login_id: Option<String>) -> Result<(), String>
 #[tauri::command]
 pub async fn import_claude_cli_from_local(app: AppHandle) -> Result<ClaudeAccount, String> {
     let account = claude_account::import_cli_from_local()?;
+    let _ = crate::modules::tray::update_tray_menu(&app);
+    Ok(account)
+}
+
+#[tauri::command]
+pub async fn claude_import_desktop_from_local(
+    app: AppHandle,
+    account_name: Option<String>,
+) -> Result<ClaudeAccount, String> {
+    let account = tauri::async_runtime::spawn_blocking(move || {
+        claude_account::import_desktop_from_local(account_name.as_deref())
+    })
+    .await
+    .map_err(|error| format!("导入本机 Claude Desktop 登录失败: {}", error))??;
     let _ = crate::modules::tray::update_tray_menu(&app);
     Ok(account)
 }

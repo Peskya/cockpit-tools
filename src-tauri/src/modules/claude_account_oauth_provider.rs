@@ -330,6 +330,9 @@ fn slim_claude_code_config_snapshot(config: &Value) -> Value {
     if let Some(email) = config.get("email").cloned() {
         object.insert("email".to_string(), email);
     }
+    if let Some(surface) = config.get("cockpitSurface").cloned() {
+        object.insert("cockpitSurface".to_string(), surface);
+    }
     if let Some(has_completed_onboarding) = config.get("hasCompletedOnboarding").cloned() {
         object.insert(
             "hasCompletedOnboarding".to_string(),
@@ -578,6 +581,17 @@ fn derive_account_from_snapshots(
     account.desktop_gateway_connection_mode = None;
     account.desktop_gateway_upstream_models = None;
     account.desktop_gateway_model_mappings = None;
+    let mut config_raw = config_raw;
+    if config_raw.get("cockpitSurface").is_none() {
+        let previous_surface = account
+            .claude_config_raw
+            .as_ref()
+            .and_then(|config| config.get("cockpitSurface"))
+            .cloned();
+        if let (Some(surface), Some(object)) = (previous_surface, config_raw.as_object_mut()) {
+            object.insert("cockpitSurface".to_string(), surface);
+        }
+    }
     account.claude_credentials_raw = Some(credentials_raw);
     account.claude_config_raw = Some(config_raw);
     account.last_used = now;

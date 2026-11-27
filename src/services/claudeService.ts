@@ -6,16 +6,8 @@ import type {
   ClaudeDesktopGatewayConnectionMode,
   ClaudeDesktopGatewayModelMapping,
   ClaudeDesktopGatewayModelsResult,
-  ClaudeDesktopLoginStartResponse,
   ClaudeOAuthStartResponse,
 } from '../types/claude';
-
-type ClaudeDesktopLoginStartResponseRaw = Partial<ClaudeDesktopLoginStartResponse> & {
-  login_id?: string;
-  user_data_dir?: string;
-  expires_in?: number;
-  interval_seconds?: number;
-};
 
 type ClaudeOAuthStartResponseRaw = Partial<ClaudeOAuthStartResponse> & {
   login_id?: string;
@@ -31,25 +23,6 @@ export interface ClaudeCliLaunchInfo {
   launchCommand: string;
 }
 
-function normalizeClaudeDesktopLoginStartResponse(
-  raw: ClaudeDesktopLoginStartResponseRaw,
-): ClaudeDesktopLoginStartResponse {
-  const loginId = raw.loginId ?? raw.login_id ?? '';
-  const userDataDir = raw.userDataDir ?? raw.user_data_dir ?? '';
-  const expiresIn = Number(raw.expiresIn ?? raw.expires_in ?? 0);
-  const intervalSeconds = Number(raw.intervalSeconds ?? raw.interval_seconds ?? 0);
-
-  if (!loginId || !userDataDir) {
-    throw new Error('Claude login start 响应缺少关键字段');
-  }
-
-  return {
-    loginId,
-    userDataDir,
-    expiresIn: Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : 1800,
-    intervalSeconds: Number.isFinite(intervalSeconds) && intervalSeconds > 0 ? intervalSeconds : 2,
-  };
-}
 
 function normalizeClaudeOAuthStartResponse(raw: ClaudeOAuthStartResponseRaw): ClaudeOAuthStartResponse {
   const loginId = raw.loginId ?? raw.login_id ?? '';
@@ -81,16 +54,10 @@ export async function deleteClaudeAccounts(accountIds: string[]): Promise<void> 
   return await invoke('delete_claude_accounts', { accountIds });
 }
 
-export async function uninstallClaudeDesktopLoginComponent(): Promise<void> {
-  return await invoke('claude_uninstall_desktop_login_component');
-}
-
-export async function getClaudeDesktopLoginComponentStorage(): Promise<{ sizeBytes: number }> {
-  const raw = await invoke<{ sizeBytes?: number; size_bytes?: number }>(
-    'claude_get_desktop_login_component_storage',
-  );
-  const sizeBytes = Number(raw.sizeBytes ?? raw.size_bytes ?? 0);
-  return { sizeBytes: Number.isFinite(sizeBytes) && sizeBytes >= 0 ? sizeBytes : 0 };
+export async function importClaudeDesktopFromLocal(accountName?: string): Promise<ClaudeAccount> {
+  return await invoke('claude_import_desktop_from_local', {
+    accountName: accountName?.trim() || null,
+  });
 }
 
 export async function importClaudeFromJson(jsonContent: string): Promise<ClaudeAccount[]> {
@@ -205,27 +172,6 @@ export async function importClaudeCliFromLocal(): Promise<ClaudeAccount> {
   return await invoke('import_claude_cli_from_local');
 }
 
-export async function claudeDesktopLoginStart(progressId?: string): Promise<ClaudeDesktopLoginStartResponse> {
-  const raw = await invoke<ClaudeDesktopLoginStartResponseRaw>('claude_desktop_login_start', {
-    progressId: progressId || null,
-  });
-  return normalizeClaudeDesktopLoginStartResponse(raw);
-}
-
-export async function claudeDesktopLoginComplete(
-  loginId: string,
-  accountName?: string,
-): Promise<ClaudeAccount> {
-  return await invoke('claude_desktop_login_complete', {
-    loginId,
-    accountName: accountName?.trim() || null,
-  });
-}
-
-export async function claudeDesktopLoginCancel(loginId?: string): Promise<void> {
-  return await invoke('claude_desktop_login_cancel', { loginId: loginId ?? null });
-}
-
 export async function claudeOauthLoginStart(): Promise<ClaudeOAuthStartResponse> {
   const raw = await invoke<ClaudeOAuthStartResponseRaw>('claude_oauth_login_start');
   return normalizeClaudeOAuthStartResponse(raw);
@@ -240,11 +186,13 @@ export async function claudeOauthLoginComplete(
   loginId: string,
   callbackOrCode: string,
   emailHint?: string,
+  surface?: 'desktop',
 ): Promise<ClaudeAccount> {
   return await invoke('claude_oauth_login_complete', {
     loginId,
     callbackOrCode,
     emailHint: emailHint?.trim() || null,
+    surface: surface ?? null,
   });
 }
 

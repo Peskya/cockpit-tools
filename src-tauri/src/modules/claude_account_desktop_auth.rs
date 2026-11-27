@@ -585,6 +585,19 @@ fn import_desktop_profile_snapshot(
     save_account_and_index(account)
 }
 
+/// 参考 claude-account-switcher：用户先在官方 Claude Desktop 正常登录一次，
+/// 这里关闭 Desktop（让 Cookies 落盘并解除占用），把当前登录态完整保存为账号快照，
+/// 随后重新打开 Desktop。之后切换账号时由 restore_desktop_profile_snapshot 写回，无需再次验证码。
+pub fn import_desktop_from_local(account_name: Option<&str>) -> Result<ClaudeAccount, String> {
+    let profile_dir = get_default_claude_desktop_user_data_dir()?;
+    quit_claude_desktop_for_profile_write()?;
+    let result = import_desktop_profile_snapshot(&profile_dir, account_name, "desktop_local");
+    if let Err(error) = launch_default_claude_desktop() {
+        logger::log_warn(&format!("[Claude] 导入后重新打开 Claude Desktop 失败: {error}"));
+    }
+    result
+}
+
 pub fn import_cli_from_local() -> Result<ClaudeAccount, String> {
     let config_dir = get_default_claude_code_config_dir()?;
     let credentials_raw = read_claude_code_credentials(&config_dir);
@@ -1516,6 +1529,7 @@ pub async fn complete_oauth_login(
     login_id: &str,
     callback_or_code: &str,
     email_hint: Option<&str>,
+    surface: Option<&str>,
 ) -> Result<ClaudeAccount, String> {
     let pending = get_pending_oauth_login_for(login_id)?;
     let (code, callback_state) = parse_oauth_callback_input(callback_or_code)?;
@@ -1537,8 +1551,16 @@ pub async fn complete_oauth_login(
             None
         }
     };
-    let (credentials, config) =
+    let (credentials, mut config) =
         build_oauth_snapshots(&token_response, profile.as_ref(), email_hint)?;
+    if surface == Some("desktop") {
+        if let Some(object) = config.as_object_mut() {
+            object.insert(
+                DESKTOP_LINK_SURFACE_KEY.to_string(),
+                Value::String("desktop".to_string()),
+            );
+        }
+    }
     let account = upsert_account_from_snapshots(credentials, config)?;
     clear_pending_oauth_login_if_matches(login_id);
     Ok(account)
@@ -3035,19 +3057,7 @@ pub fn inject_to_claude_config(
         restore_default_desktop_gateway_official_config()?;
         restore_desktop_profile_snapshot(&snapshot_dir, &target_dir, account.account_uuid.as_deref())?;
         restore_default_desktop_gateway_official_config()?;
-        #[cfg(target_os = "macos")]
-        let sync_warning = if crate::modules::config::get_user_config().claude_share_code_sessions_on_switch {
-            desktop_code_sessions::sync_before_launch(&target_dir, &account).err()
-                .map(|error| {
-                    let message = format!("同步 Code 会话列表失败：{error}");
-                    logger::log_warn(&format!("[Claude Switch] {message}"));
-                    message
-                })
-        } else {
-            None
-        };
-        #[cfg(not(target_os = "macos"))]
-        let sync_warning = None;
+        let sync_warning = sync_desktop_code_sessions_if_enabled(&target_dir, &account);
 
         let mut updated = account.clone();
         updated.last_used = now_ts_ms();
@@ -3070,7 +3080,41 @@ pub fn inject_to_claude_config(
         current.last_used = now_ts_ms();
         Ok(())
     })?;
+    // 授权链接添加的 Desktop 账号：把其它账号的聊天列表带到该账号目录，
+    // 之后在 Claude Desktop 登录同一账号即可看到历史聊天。
+    if config_dir.is_none() && is_desktop_link_account(&account) && !is_claude_desktop_running() {
+        if let Ok(target_dir) = get_default_claude_desktop_user_data_dir() {
+            return Ok(sync_desktop_code_sessions_if_enabled(&target_dir, &account));
+        }
+    }
     Ok(None)
+}
+
+const DESKTOP_LINK_SURFACE_KEY: &str = "cockpitSurface";
+
+pub(crate) fn is_desktop_link_account(account: &ClaudeAccount) -> bool {
+    account
+        .claude_config_raw
+        .as_ref()
+        .and_then(|config| config.get(DESKTOP_LINK_SURFACE_KEY))
+        .and_then(Value::as_str)
+        == Some("desktop")
+}
+
+fn sync_desktop_code_sessions_if_enabled(
+    profile_dir: &Path,
+    account: &ClaudeAccount,
+) -> Option<String> {
+    if !crate::modules::config::get_user_config().claude_share_code_sessions_on_switch {
+        return None;
+    }
+    desktop_code_sessions::sync_before_launch(profile_dir, account)
+        .err()
+        .map(|error| {
+            let message = format!("同步 Code 会话列表失败：{error}");
+            logger::log_warn(&format!("[Claude Switch] {message}"));
+            message
+        })
 }
 
 pub fn inject_to_claude(account_id: &str) -> Result<Option<String>, String> {

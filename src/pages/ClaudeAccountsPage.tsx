@@ -40,7 +40,6 @@ import {
 } from 'lucide-react';
 import { AccountLastUsed } from '../components/AccountLastUsed';
 import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
@@ -54,7 +53,6 @@ import { SingleSelectDropdown } from '../components/SingleSelectDropdown';
 import { TagEditModal } from '../components/TagEditModal';
 import { ClaudeIcon } from '../components/icons/ClaudeIcon';
 import { ClaudeCliUserConfigAction } from '../components/claude/ClaudeCliUserConfigAction';
-import { ClaudeDesktopRuntimeManager } from '../components/claude/ClaudeDesktopRuntimeManager';
 import { ModelProviderUsagePanel } from '../components/model-provider/ModelProviderUsagePanel';
 import { PlatformGroupSwitcher } from '../components/platform/PlatformGroupSwitcher';
 import { useEscClose } from '../hooks/useEscClose';
@@ -86,8 +84,6 @@ import type {
   ClaudeAccount,
   ClaudeDesktopGatewayConnectionMode,
   ClaudeDesktopGatewayModelMapping,
-  ClaudeDesktopLoginStartResponse,
-  ClaudeDesktopLoginProgressPayload,
   ClaudeOAuthStartResponse,
 } from '../types/claude';
 import { isMenuVisiblePlatform, type PlatformId } from '../types/platform';
@@ -148,7 +144,6 @@ const CLAUDE_FLOW_NOTICE_COLLAPSED_KEY = 'agtools.claude.flow_notice_collapsed';
 const CLAUDE_ACCOUNTS_VIEW_MODE_KEY = 'agtools.claude.accounts_view_mode';
 const CLAUDE_API_KEY_USAGE_CACHE_KEY = 'agtools.claude.apiKeyUsage.cache.v1';
 const CLAUDE_API_KEY_USAGE_REFRESH_THROTTLE_MS = 10 * 1000;
-const CLAUDE_DESKTOP_LOGIN_PROGRESS_EVENT = 'claude:desktop-login-progress';
 const claudeApiKeyUsageInFlight = new Set<string>();
 const claudeApiKeyUsageManualRefreshAt: Record<string, number> = {};
 
@@ -164,83 +159,8 @@ function isClaudeCloudflareError(message?: string | null): boolean {
   );
 }
 
-function createClaudeDesktopLoginProgressId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return `claude-login-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-}
-
-function clampProgressPercent(value?: number | null): number {
-  if (typeof value !== 'number' || Number.isNaN(value)) return 0;
-  return Math.max(0, Math.min(100, Math.round(value)));
-}
-
-function formatProgressBytes(value?: number | null): string | null {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
-  if (value >= 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)} MB`;
-  if (value >= 1024) return `${Math.round(value / 1024)} KB`;
-  return `${Math.round(value)} B`;
-}
-
-function getClaudeDesktopLoginProgressLabel(
-  t: TFunction,
-  progress?: ClaudeDesktopLoginProgressPayload | null,
-): string {
-  switch (progress?.phase) {
-    case 'start':
-      return t('claude.desktopOAuth.progress.start', '准备登录任务');
-    case 'profile':
-      return t('claude.desktopOAuth.progress.profile', '创建隔离 profile');
-    case 'resolve-runtime':
-      return t('claude.desktopOAuth.progress.resolveRuntime', '查找登录组件');
-    case 'check-cache':
-      return t('claude.desktopOAuth.progress.checkCache', '检查本地组件缓存');
-    case 'cached':
-      return t('claude.desktopOAuth.progress.cached', '使用本地组件缓存');
-    case 'download-start':
-      return t('claude.desktopOAuth.progress.downloadStart', '开始下载登录组件');
-    case 'downloading':
-      return t('claude.desktopOAuth.progress.downloading', '下载登录组件');
-    case 'downloaded':
-      return t('claude.desktopOAuth.progress.downloaded', '登录组件下载完成');
-    case 'verify':
-      return t('claude.desktopOAuth.progress.verify', '校验组件完整性');
-    case 'extract':
-      return t('claude.desktopOAuth.progress.extract', '解压登录组件');
-    case 'runtime-ready':
-      return t('claude.desktopOAuth.progress.runtimeReady', '登录组件已准备');
-    case 'launch':
-      return t('claude.desktopOAuth.progress.launch', '启动 Claude 登录窗口');
-    case 'ready':
-      return t('claude.desktopOAuth.progress.ready', '登录窗口已打开');
-    default:
-      return t('claude.desktopOAuth.progress.default', '准备登录组件');
-  }
-}
-
-function getClaudeDesktopLoginProgressDetail(
-  t: TFunction,
-  progress?: ClaudeDesktopLoginProgressPayload | null,
-): string {
-  const downloaded = formatProgressBytes(progress?.downloadedBytes);
-  const total = formatProgressBytes(progress?.totalBytes);
-  if (progress?.phase === 'downloading' || progress?.phase === 'downloaded') {
-    if (downloaded && total) {
-      return t('claude.desktopOAuth.progress.bytesWithTotal', '已下载 {{downloaded}}，共 {{total}}', {
-        downloaded,
-        total,
-      });
-    }
-    if (downloaded) {
-      return t('claude.desktopOAuth.progress.bytesOnly', '已下载 {{downloaded}}', { downloaded });
-    }
-  }
-  return t('claude.desktopOAuth.progress.hint', '首次准备完成后，后续会直接复用本地缓存。');
-}
-
 type ViewMode = 'grid' | 'list';
-type AddTab = 'desktop' | 'desktopGateway' | 'oauth' | 'apikey' | 'import';
+type AddTab = 'desktopLocal' | 'desktopGateway' | 'oauth' | 'apikey' | 'import';
 type ClaudeSubPlatform = 'desktop' | 'cli';
 type ClaudePageSection = ClaudeSubPlatform | 'instances';
 const DEFAULT_CLAUDE_API_PROVIDER_ID = getDefaultClaudeApiProviderPresetId();
@@ -662,18 +582,26 @@ function isClaudeApiKeyFunAccount(account: ClaudeAccount): boolean {
 function buildClaudeQuotaSummaryItems(account: ClaudeAccount, t: TFunction): ClaudeQuotaSummaryItem[] {
   const quota = account.quota;
   if (!quota) return [];
+  // 与 sub2api 一致：窗口重置时间已过则视为已重置（0%，无重置时间），避免显示过期用量。
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const settleWindow = (percentage: number, resetTime?: number | null) =>
+    typeof resetTime === 'number' && resetTime > 0 && resetTime <= nowSeconds
+      ? { percentage: 0, resetTime: null }
+      : { percentage, resetTime };
+  const fiveHour = settleWindow(quota.five_hour_percentage, quota.five_hour_reset_time);
+  const sevenDay = settleWindow(quota.seven_day_percentage, quota.seven_day_reset_time);
   const items: ClaudeQuotaSummaryItem[] = [
     {
       key: 'five-hour',
       label: t('claude.quota.fiveHour', 'Current session'),
-      percentage: resolveClaudeDisplayPercentage(quota.five_hour_percentage),
-      resetTime: quota.five_hour_reset_time,
+      percentage: resolveClaudeDisplayPercentage(fiveHour.percentage),
+      resetTime: fiveHour.resetTime,
     },
     {
       key: 'seven-day',
       label: t('claude.quota.sevenDay', 'Current week (all models)'),
-      percentage: resolveClaudeDisplayPercentage(quota.seven_day_percentage),
-      resetTime: quota.seven_day_reset_time,
+      percentage: resolveClaudeDisplayPercentage(sevenDay.percentage),
+      resetTime: sevenDay.resetTime,
     },
   ];
   return items;
@@ -755,9 +683,10 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
   const [isFlowNoticeCollapsed, setIsFlowNoticeCollapsed] =
     useDurableUiBooleanSetting(CLAUDE_FLOW_NOTICE_COLLAPSED_KEY);
   const [showAddModal, setShowAddModal] = useState(false);
-  const [addTab, setAddTab] = useState<AddTab>('desktop');
+  const [addTab, setAddTab] = useState<AddTab>('oauth');
   const [jsonInput, setJsonInput] = useState('');
   const [importing, setImporting] = useState(false);
+  const [desktopLocalName, setDesktopLocalName] = useState('');
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [apiKeyNameInput, setApiKeyNameInput] = useState('');
   const [apiKeyInputVisible, setApiKeyInputVisible] = useState(false);
@@ -788,11 +717,6 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
     new WeakMap<ClaudeDesktopGatewayModelMapping, string>(),
   );
   const desktopGatewayMappingRowKeySequenceRef = useRef(0);
-  const [desktopLogin, setDesktopLogin] = useState<ClaudeDesktopLoginStartResponse | null>(null);
-  const [desktopLoginProgress, setDesktopLoginProgress] = useState<ClaudeDesktopLoginProgressPayload | null>(null);
-  const [desktopAccountNameInput, setDesktopAccountNameInput] = useState('');
-  const [desktopStarting, setDesktopStarting] = useState(false);
-  const [desktopCompleting, setDesktopCompleting] = useState(false);
   const [cliImportingLocal, setCliImportingLocal] = useState(false);
   const [oauthLogin, setOauthLogin] = useState<ClaudeOAuthStartResponse | null>(null);
   const [oauthCallbackInput, setOauthCallbackInput] = useState('');
@@ -808,8 +732,6 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
   );
   const apiKeyUsageInFlightRef = useRef<Set<string>>(claudeApiKeyUsageInFlight);
   const apiKeyUsageManualRefreshAtRef = useRef<Record<string, number>>(claudeApiKeyUsageManualRefreshAt);
-  const desktopLoginProgressIdRef = useRef<string | null>(null);
-  const desktopLoginProgressUnlistenRef = useRef<UnlistenFn | null>(null);
   const oauthPrepareAttemptedRef = useRef(false);
   const [switching, setSwitching] = useState<string | null>(null);
   const [cliLaunchingAccountId, setCliLaunchingAccountId] = useState<string | null>(null);
@@ -885,29 +807,13 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
     },
   });
 
+  // Desktop 与 CLI 都使用授权链接登录；Desktop 不再启动自带客户端。
   const getDefaultAddTab = useCallback(
-    (platform: ClaudeSubPlatform = activeSubPlatform): AddTab =>
-      platform === 'desktop' ? 'desktop' : 'oauth',
+    (_platform: ClaudeSubPlatform = activeSubPlatform): AddTab => 'oauth',
     [activeSubPlatform],
   );
 
-  const cleanupDesktopLoginProgressListener = useCallback(() => {
-    desktopLoginProgressIdRef.current = null;
-    const unlisten = desktopLoginProgressUnlistenRef.current;
-    desktopLoginProgressUnlistenRef.current = null;
-    if (unlisten) {
-      try {
-        unlisten();
-      } catch {
-        // ignore listener cleanup failures
-      }
-    }
-  }, []);
-
-  useEffect(() => cleanupDesktopLoginProgressListener, [cleanupDesktopLoginProgressListener]);
-
   const resetAddModalState = useCallback((platform: ClaudeSubPlatform = activeSubPlatform) => {
-    cleanupDesktopLoginProgressListener();
     setAddTab(getDefaultAddTab(platform));
     setJsonInput('');
     setApiKeyInput('');
@@ -929,27 +835,21 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
     setEditingDesktopGatewayAccountId(null);
     desktopGatewayModelsFetchSignatureRef.current = '';
     desktopGatewayModelsFetchRequestRef.current += 1;
-    setDesktopLogin(null);
-    setDesktopLoginProgress(null);
-    setDesktopAccountNameInput('');
     setOauthLogin(null);
     setOauthCallbackInput('');
     setOauthEmailHint('');
     setOauthCopied(false);
     oauthPrepareAttemptedRef.current = false;
     setAddModalError(null);
-  }, [activeSubPlatform, cleanupDesktopLoginProgressListener, getDefaultAddTab, setAddModalError]);
+  }, [activeSubPlatform, getDefaultAddTab, setAddModalError]);
 
   const closeAddModal = useCallback(() => {
-    if (desktopLogin?.loginId) {
-      void claudeService.claudeDesktopLoginCancel(desktopLogin.loginId);
-    }
     if (oauthLogin?.loginId) {
       void claudeService.claudeOauthLoginCancel(oauthLogin.loginId);
     }
     resetAddModalState();
     setShowAddModal(false);
-  }, [desktopLogin?.loginId, oauthLogin?.loginId, resetAddModalState]);
+  }, [oauthLogin?.loginId, resetAddModalState]);
 
   useEscClose(showAddModal, closeAddModal);
   useEscClose(Boolean(cliLaunchModal), () => setCliLaunchModal(null));
@@ -1342,10 +1242,6 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
   const selectAddTab = (tab: AddTab) => {
     if (editingDesktopGatewayAccountId) return;
     setAddModalError(null);
-    if (tab !== 'desktop' && desktopLogin?.loginId) {
-      void claudeService.claudeDesktopLoginCancel(desktopLogin.loginId);
-      setDesktopLogin(null);
-    }
     if (tab !== 'oauth' && oauthLogin?.loginId) {
       void claudeService.claudeOauthLoginCancel(oauthLogin.loginId);
       setOauthLogin(null);
@@ -1489,57 +1385,11 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
     }
   };
 
-  const handleStartDesktopLogin = async () => {
-    cleanupDesktopLoginProgressListener();
-    const progressId = createClaudeDesktopLoginProgressId();
-    desktopLoginProgressIdRef.current = progressId;
-    setDesktopStarting(true);
-    setAddModalError(null);
-    setDesktopLoginProgress({
-      progressId,
-      phase: 'start',
-      percent: 0,
-    });
-    try {
-      desktopLoginProgressUnlistenRef.current = await listen<ClaudeDesktopLoginProgressPayload>(
-        CLAUDE_DESKTOP_LOGIN_PROGRESS_EVENT,
-        (event) => {
-          const payload = event.payload;
-          if (!payload || payload.progressId !== desktopLoginProgressIdRef.current) return;
-          setDesktopLoginProgress((previous) => ({
-            ...payload,
-            percent: payload.percent ?? previous?.percent ?? null,
-            downloadedBytes: payload.downloadedBytes ?? previous?.downloadedBytes ?? null,
-            totalBytes: payload.totalBytes ?? previous?.totalBytes ?? null,
-          }));
-        },
-      );
-      const login = await claudeService.claudeDesktopLoginStart(progressId);
-      setDesktopLogin(login);
-      setDesktopLoginProgress((previous) => ({
-        progressId,
-        phase: 'ready',
-        percent: 100,
-        downloadedBytes: previous?.downloadedBytes ?? null,
-        totalBytes: previous?.totalBytes ?? null,
-      }));
-    } catch (error) {
-      setAddModalError(String(error).replace(/^Error:\s*/, ''));
-    } finally {
-      cleanupDesktopLoginProgressListener();
-      setDesktopStarting(false);
-    }
-  };
-
-  const handleCompleteDesktopLogin = async () => {
-    if (!desktopLogin) return;
-    setDesktopCompleting(true);
+  const handleImportDesktopFromLocal = async () => {
+    setImporting(true);
     setAddModalError(null);
     try {
-      const account = await claudeService.claudeDesktopLoginComplete(
-        desktopLogin.loginId,
-        desktopAccountNameInput,
-      );
+      const account = await claudeService.importClaudeDesktopFromLocal(desktopLocalName);
       await store.fetchAccounts();
       setMessage({
         text: t('claude.desktopOAuth.importSuccess', 'Claude 登录态已导入：{{name}}', {
@@ -1550,7 +1400,7 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
     } catch (error) {
       setAddModalError(String(error).replace(/^Error:\s*/, ''));
     } finally {
-      setDesktopCompleting(false);
+      setImporting(false);
     }
   };
 
@@ -1625,6 +1475,7 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
         oauthLogin.loginId,
         callbackOrCode,
         oauthEmailHint,
+        isDesktopSubPlatform ? 'desktop' : undefined,
       );
       await store.fetchAccounts();
       setMessage({
@@ -2784,8 +2635,6 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
   const addModalBusy =
     importing ||
     apiKeyImporting ||
-    desktopStarting ||
-    desktopCompleting ||
     cliImportingLocal ||
     oauthStarting ||
     oauthCompleting;
@@ -3251,12 +3100,20 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
               {isDesktopSubPlatform ? (
                 <>
                   <button
-                    className={`modal-tab ${addTab === 'desktop' ? 'active' : ''}`}
-                    onClick={() => selectAddTab('desktop')}
+                    className={`modal-tab ${addTab === 'oauth' ? 'active' : ''}`}
+                    onClick={() => selectAddTab('oauth')}
+                    type="button"
+                  >
+                    <Globe size={14} />
+                    <span className="modal-tab-label">{t('claude.addTabs.oauth', 'OAuth')}</span>
+                  </button>
+                  <button
+                    className={`modal-tab ${addTab === 'desktopLocal' ? 'active' : ''}`}
+                    onClick={() => selectAddTab('desktopLocal')}
                     type="button"
                   >
                     <Monitor size={14} />
-                    <span className="modal-tab-label">{t('claude.addTabs.desktop', 'Desktop')}</span>
+                    <span className="modal-tab-label">{t('claude.addTabs.desktopLocal', '本机')}</span>
                   </button>
                   <button
                     className={`modal-tab ${addTab === 'desktopGateway' ? 'active' : ''}`}
@@ -3302,92 +3159,40 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
             </div>}
             <div className="modal-body">
               <ModalErrorMessage message={addModalError} scrollKey={addModalErrorScrollKey} />
-              {addTab === 'desktop' && (
+              {addTab === 'desktopLocal' && (
                 <div className="add-section">
                   <div className="add-method-card">
                     <div className="method-icon">
                       <Monitor size={20} />
                     </div>
                     <div>
-                      <h3>{t('claude.desktopOAuth.title', 'Claude 登录')}</h3>
+                      <h3>{t('claude.desktopLocal.title', '导入本机 Claude Desktop 登录')}</h3>
                       <p>
                         {t(
-                          'claude.desktopOAuth.desc',
-                          '在本工具打开 Claude 登录窗口，支持 Google、Apple、邮箱和 free 账号。',
+                          'claude.desktopLocal.desc',
+                          '先在官方 Claude Desktop 登录要保存的账号，再点击导入。会短暂关闭并重新打开 Claude，登录态保存后切换账号无需再次输入验证码。',
                         )}
                       </p>
                     </div>
-                    <button
-                      className="btn btn-primary"
-                      onClick={() => void handleStartDesktopLogin()}
-                      disabled={addModalBusy || Boolean(desktopLogin)}
-                    >
-                      {desktopStarting ? <RefreshCw size={14} className="loading-spinner" /> : <ExternalLink size={14} />}
-                      {desktopStarting
-                        ? t('claude.desktopOAuth.preparingRuntime', '准备登录组件...')
-                        : t('claude.desktopOAuth.start', '打开登录')}
-                    </button>
                   </div>
-                  <p className="oauth-hint">
-                    {t(
-                      'claude.desktopOAuth.hint',
-                      '登录态会先保存到本工具本地账号库，不会立刻写入官方 Claude；切号时才写回 Claude。',
-                    )}
-                  </p>
-                  <p className="oauth-hint">
-                    {t(
-                      'claude.desktopOAuth.runtimeHint',
-                      '首次使用时会下载并校验 Electron 登录组件到本地应用数据目录；安装包不内置，之后复用本地缓存。',
-                    )}
-                  </p>
-                  <ClaudeDesktopRuntimeManager disabled={addModalBusy || Boolean(desktopLogin)} onError={setAddModalError} onSuccess={(text) => setMessage({ text })} />
-                  {desktopStarting && desktopLoginProgress && (
-                    <div className="claude-desktop-login-progress" role="status" aria-live="polite">
-                      <div className="claude-desktop-login-progress__head">
-                        <strong>{getClaudeDesktopLoginProgressLabel(t, desktopLoginProgress)}</strong>
-                        <span>{clampProgressPercent(desktopLoginProgress.percent)}%</span>
-                      </div>
-                      <div className="claude-desktop-login-progress__bar" aria-hidden="true">
-                        <span style={{ width: `${clampProgressPercent(desktopLoginProgress.percent)}%` }} />
-                      </div>
-                      <p>{getClaudeDesktopLoginProgressDetail(t, desktopLoginProgress)}</p>
-                    </div>
-                  )}
                   <div className="form-group">
                     <label>{t('claude.desktopOAuth.nameLabel', '账号名称')}</label>
                     <input
                       className="form-input"
-                      value={desktopAccountNameInput}
-                      onChange={(event) => setDesktopAccountNameInput(event.target.value)}
+                      value={desktopLocalName}
+                      onChange={(event) => setDesktopLocalName(event.target.value)}
                       placeholder={t('claude.desktopOAuth.namePlaceholder', '可选，例如 Claude Free')}
                     />
                   </div>
-                  {desktopLogin && (
-                    <div className="oauth-url-section">
-                      <p className="section-desc">
-                        {t(
-                          'claude.desktopOAuth.waiting',
-                          '请在已打开的 Claude 授权窗口完成登录。看到聊天页后回到这里点击完成导入。',
-                        )}
-                      </p>
-                      <div className="oauth-url-box">
-                        <input
-                          value={desktopLogin.userDataDir}
-                          readOnly
-                          aria-label={t('claude.desktopOAuth.profileDir', '隔离 profile 目录')}
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-full"
-                        onClick={() => void handleCompleteDesktopLogin()}
-                        disabled={addModalBusy}
-                      >
-                        {desktopCompleting ? <RefreshCw size={14} className="loading-spinner" /> : <Download size={14} />}
-                        {desktopCompleting ? t('common.loading', '加载中...') : t('claude.desktopOAuth.complete', '完成导入')}
-                      </button>
-                    </div>
-                  )}
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-full"
+                    onClick={() => void handleImportDesktopFromLocal()}
+                    disabled={addModalBusy}
+                  >
+                    {importing ? <RefreshCw size={14} className="loading-spinner" /> : <Download size={14} />}
+                    {importing ? t('common.loading', '加载中...') : t('claude.desktopLocal.import', '导入当前登录')}
+                  </button>
                 </div>
               )}
               {addTab === 'oauth' && (
