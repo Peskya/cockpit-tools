@@ -10,6 +10,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.5.3] - 2026-11-27
+
+### Added
+
+- **Claude Desktop** accounts can be added through an OAuth authorization link (PKCE), without the bundled login client. Accounts added this way appear on the Desktop page.
+- **Claude Desktop** adds a Local import: after signing in to the official Claude Desktop, choose Import Current Login. Cockpit Tools restarts Desktop, saves the login snapshot, and can switch to it later.
+
+### Fixed
+
+- **Claude quota** windows whose reset time has passed now show as reset instead of stale usage and reset times.
+- **Claude Code session sync** runs on every platform, keeps deleted sessions deleted, deduplicates by session ID, and never copies account-bound cloud session fields to another account.
+- **Claude Code session sync** no longer fails with "access denied" on Windows when restoring file modification times.
+
+### Changed
+
+- This release ships Windows and Linux packages only, and the updater now reads releases from this repository.
+
 ## [1.5.2] - 2026-11-26
 
 ### Added

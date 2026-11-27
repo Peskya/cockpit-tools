@@ -30,7 +30,7 @@ function shellScripts(job) {
 test("release remains draft until all assets, manifests, and checksums are ready", () => {
   const prepare = jobBody("prepare-release", "build-windows");
   const finalize = jobBody("finalize-legacy-latest", "publish-release");
-  const publish = jobBody("publish-release", "update-homebrew-cask");
+  const publish = jobBody("publish-release", "validate-release-artifacts");
 
   assert.match(prepare, /gh release create "\$\{TAG\}" --draft/);
   assert.doesNotMatch(prepare, /--draft=false/);
@@ -39,22 +39,28 @@ test("release remains draft until all assets, manifests, and checksums are ready
   assert.match(publish, /gh release edit "\$\{TAG\}" --draft=false --prerelease=false --latest/);
 });
 
-test("public updater verification and Homebrew run only after publication", () => {
-  const publish = jobBody("publish-release", "update-homebrew-cask");
-  const homebrew = jobBody("update-homebrew-cask");
+test("public updater verification runs only after publication", () => {
+  const publish = jobBody("publish-release", "validate-release-artifacts");
 
   assert.match(publish, /Verify complete published updater state/);
   assert.match(publish, /verify_published_updater_manifests\.cjs/);
-  assert.match(homebrew, /needs:[\s\S]*publish-release/);
+});
+
+test("fork releases ship Windows and Linux only, without Apple signing or Homebrew", () => {
+  assert.doesNotMatch(workflow, /build-macos-|update-homebrew-cask|macos-signing|APPLE_/);
+  assert.doesNotMatch(workflow, /darwin-(aarch64|x86_64)/);
+  for (const [job, next] of [
+    ["finalize-legacy-latest", "publish-release"],
+    ["validate-release-artifacts"],
+  ]) {
+    assert.match(jobBody(job, next), /build_merged_latest_json\.cjs[\s\S]*--skip-darwin/);
+  }
 });
 
 test("every release upload uses the draft-safe retry helper", () => {
   assert.doesNotMatch(workflow, /gh release upload/);
   for (const [job, next] of [
-    ["build-windows", "build-macos-aarch64"],
-    ["build-macos-aarch64", "build-macos-x86_64"],
-    ["build-macos-x86_64", "build-macos-universal"],
-    ["build-macos-universal", "build-linux"],
+    ["build-windows", "build-linux"],
     ["build-linux", "build-linux-cli"],
     ["build-linux-cli", "finalize-legacy-latest"],
     ["finalize-legacy-latest", "publish-release"],
@@ -83,55 +89,9 @@ test("standalone Linux CLI archives join release checksums and validation", () =
   assert.match(validation, /for arch in x86_64 aarch64; do\n\s+test -f .*cockpit-cli_/);
 });
 
-test("macOS release builds use the wrapper that cleans temporary DMG mounts", () => {
-  for (const [job, next, target] of [
-    ["build-macos-aarch64", "build-macos-x86_64", "aarch64-apple-darwin"],
-    ["build-macos-x86_64", "build-macos-universal", "x86_64-apple-darwin"],
-  ]) {
-    assert.ok(jobBody(job, next).includes(`node scripts/tauri.cjs build --ci --target ${target}`));
-  }
-  assert.match(jobBody("build-macos-universal", "build-linux"), /node scripts\/tauri.cjs bundle --ci --target universal-apple-darwin/);
-});
-
-test("all macOS release assets pass signing and notarization before staging and upload", () => {
-  for (const [job, next] of [
-    ["build-macos-aarch64", "build-macos-x86_64"],
-    ["build-macos-x86_64", "build-macos-universal"],
-    ["build-macos-universal", "build-linux"],
-  ]) {
-    const body = jobBody(job, next);
-    const prepare = body.indexOf('macos-signing.cjs prepare');
-    const build = body.search(/node scripts\/tauri.cjs (build|bundle)/);
-    const dmg = body.indexOf('inject-dmg-readme.cjs');
-    const verify = body.indexOf('macos-signing.cjs finalize');
-    const stage = body.indexOf('stage_release_assets.cjs');
-    const upload = body.indexOf('upload_release_assets.cjs');
-    assert.ok(prepare >= 0 && prepare < build && build < dmg && dmg < verify && verify < stage && stage < upload, job);
-    assert.match(body, /if: always\(\)\s+run: node scripts\/release\/macos-signing.cjs cleanup/);
-    for (const name of ['APPLE_CERTIFICATE', 'APPLE_CERTIFICATE_PASSWORD', 'APPLE_SIGNING_IDENTITY', 'APPLE_ID', 'APPLE_PASSWORD', 'APPLE_TEAM_ID']) {
-      assert.ok(body.includes(`secrets.${name}`), `${job}: missing ${name}`);
-    }
-  }
-  assert.doesNotMatch(jobBody('build-windows', 'build-macos-aarch64'), /APPLE_PASSWORD/);
-  assert.doesNotMatch(jobBody('build-linux', 'finalize-legacy-latest'), /APPLE_PASSWORD/);
-});
-
-test("Universal consumes this run's verified thin inputs and does not recompile", () => {
-  const universal = jobBody("build-macos-universal", "build-linux");
-  assert.match(universal, /needs:\s+- prepare-release\s+- build-macos-aarch64\s+- build-macos-x86_64/);
-  assert.match(universal, /macos-universal.cjs --mode merge/);
-  assert.doesNotMatch(universal, /tauri\.cjs build|npx tauri build|setup-go|host-build-cache/);
-  for (const [job, next, name, target] of [
-    ["build-macos-aarch64", "build-macos-x86_64", "aarch64", "aarch64-apple-darwin"],
-    ["build-macos-x86_64", "build-macos-universal", "x86_64", "x86_64-apple-darwin"],
-  ]) {
-    const producer = jobBody(job, next);
-    assert.match(producer, /macos-universal.cjs --mode stage/);
-    assert.ok(producer.includes(`name: universal-inputs-${name}`));
-    assert.ok(universal.includes(`name: universal-inputs-${name}`));
-    assert.ok(universal.includes(`path: universal-inputs/${target}`));
-    assert.match(producer, /if-no-files-found: error/);
-  }
+test("release builds do not reference Apple credentials", () => {
+  assert.doesNotMatch(jobBody("build-windows", "build-linux"), /APPLE_PASSWORD/);
+  assert.doesNotMatch(jobBody("build-linux", "finalize-legacy-latest"), /APPLE_PASSWORD/);
 });
 
 test("trusted main CI and release jobs share caches, with correct platform separation", () => {
@@ -162,7 +122,6 @@ test("finalizes from one download, checksums the freshly generated manifest and 
   fs.writeFileSync(path.join(metadata, "release-notes.md"), "Release notes");
   fs.writeFileSync(path.join(metadata, "published-at.txt"), "2026-11-18T02:00:00Z");
   const installers = [
-    "Cockpit.Tools_aarch64.app.tar.gz", "Cockpit.Tools_x64.app.tar.gz",
     "Cockpit.Tools_1.2.3_x64_en-US.msi", "Cockpit.Tools_1.2.3_x64-setup.exe",
     "Cockpit.Tools_1.2.3_arm64-setup.exe",
     "Cockpit.Tools_1.2.3_amd64.AppImage", "Cockpit.Tools_1.2.3_aarch64.AppImage",
@@ -214,7 +173,7 @@ test("finalizes from one download, checksums the freshly generated manifest and 
 });
 
 function runPublishJob(overrides = {}) {
-  const scripts = shellScripts(jobBody("publish-release", "update-homebrew-cask"));
+  const scripts = shellScripts(jobBody("publish-release", "validate-release-artifacts"));
   assert.equal(scripts.length, 2, "expected publication and verification shell steps");
   const result = spawnSync(bash, ["--noprofile", "--norc", "-e", "-o", "pipefail", "-c", `
     gh() {
